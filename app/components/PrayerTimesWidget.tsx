@@ -1,10 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { SCHOOL } from "@/lib/school";
 
-// Calls the Aladhan API directly from the client — no backend/database involved for this piece.
-// Locked to the school's location (Keffi).
+// Calls the Aladhan API directly from the visitor's browser. No backend is involved.
+// Locked to the school's location (Keffi). Times are cached for the day so repeat
+// visits load instantly (and still work with a weak or no connection).
+// METHOD: 2 = ISNA. Change it if the local mosque follows another convention
+// (3 = Muslim World League, 4 = Umm al-Qura, etc.).
+const METHOD = 2;
 const KEFFI = { latitude: SCHOOL.latitude, longitude: SCHOOL.longitude };
 
 type PrayerTimes = {
@@ -89,45 +93,179 @@ function LatticeBackground() {
   );
 }
 
+type Payload = { timings: PrayerTimes; hijri: HijriDate };
+type Status = "loading" | "ready" | "error";
+
+const CACHE_PREFIX = "almumtaz-prayer-";
+
+// Aladhan wants DD-MM-YYYY. Using the visitor's own date avoids getting
+// "yesterday" in the first hour after midnight.
+function dayKey(d: Date): string {
+  const dd = String(d.getDate()).padStart(2, "0");
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  return `${dd}-${mm}-${d.getFullYear()}`;
+}
+
+function isPayload(p: unknown): p is Payload {
+  const x = p as Payload | undefined;
+  return (
+    !!x?.timings &&
+    !!x?.hijri &&
+    PRAYER_ORDER.every((k) => typeof x.timings[k] === "string") &&
+    typeof x.hijri.day === "string" &&
+    typeof x.hijri.month?.en === "string"
+  );
+}
+
+function readCache(key: string): Payload | null {
+  try {
+    const raw = localStorage.getItem(CACHE_PREFIX + key);
+    const parsed = raw ? JSON.parse(raw) : null;
+    return isPayload(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCache(key: string, payload: Payload) {
+  try {
+    Object.keys(localStorage)
+      .filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_PREFIX + key)
+      .forEach((k) => localStorage.removeItem(k));
+    localStorage.setItem(CACHE_PREFIX + key, JSON.stringify(payload));
+  } catch {
+    /* private mode or storage full: the widget still works, just without cache */
+  }
+}
+
+async function fetchOnce(key: string): Promise<Payload> {
+  const url =
+    `https://api.aladhan.com/v1/timings/${key}` +
+    `?latitude=${KEFFI.latitude}&longitude=${KEFFI.longitude}` +
+    `&method=${METHOD}&timezonestring=${encodeURIComponent(SCHOOL.timezone)}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    const payload = { timings: json?.data?.timings, hijri: json?.data?.date?.hijri };
+    if (!isPayload(payload)) throw new Error("Unexpected response");
+    return payload;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function Shell({ children, label }: { children: React.ReactNode; label?: string }) {
+  return (
+    <div
+      aria-busy={label === "loading"}
+      className="relative overflow-hidden rounded-2xl border border-gold/30 bg-white shadow-sm p-6 max-w-sm w-full"
+    >
+      {children}
+    </div>
+  );
+}
+
+function Skeleton() {
+  const bar = "animate-pulse rounded bg-ink/10";
+  return (
+    <Shell label="loading">
+      <span className="sr-only">Loading prayer times</span>
+      <div className={`${bar} h-5 w-36`} />
+      <div className={`${bar} mt-3 h-3 w-24`} />
+      <div className={`${bar} mt-2 mb-5 h-3 w-44`} />
+      {Array.from({ length: 6 }).map((_, i) => (
+        <div key={i} className="flex items-center justify-between py-2.5">
+          <div className={`${bar} h-4 w-16`} />
+          <div className={`${bar} h-4 w-20`} />
+        </div>
+      ))}
+      <div className="mt-4 flex flex-col items-center gap-2 border-t border-ink/10 pt-4">
+        <div className={`${bar} h-3 w-20`} />
+        <div className={`${bar} h-7 w-32`} />
+      </div>
+    </Shell>
+  );
+}
+
 export default function PrayerTimesWidget() {
-  const [times, setTimes] = useState<PrayerTimes | null>(null);
-  const [hijri, setHijri] = useState<HijriDate | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [now, setNow] = useState(new Date());
+  const [data, setData] = useState<Payload | null>(null);
+  const [status, setStatus] = useState<Status>("loading");
+  const [now, setNow] = useState<Date | null>(null);
+  const [day, setDay] = useState<string | null>(null);
 
-  useEffect(() => {
-    const url = `https://api.aladhan.com/v1/timings?latitude=${KEFFI.latitude}&longitude=${KEFFI.longitude}&method=2`;
-
-    fetch(url)
-      .then((res) => res.json())
-      .then((data) => {
-        setTimes(data.data.timings);
-        setHijri(data.data.date.hijri);
-      })
-      .catch(() => setError("Could not load prayer times."));
+  const load = useCallback(async (key: string) => {
+    // 1. Show today's cached times immediately, if we have them.
+    const cached = readCache(key);
+    if (cached) {
+      setData(cached);
+      setStatus("ready");
+      return;
+    }
+    // 2. Otherwise fetch, with a timeout and up to three tries.
+    setStatus("loading");
+    for (const delay of [0, 1500, 4000]) {
+      if (delay) await wait(delay);
+      try {
+        const payload = await fetchOnce(key);
+        writeCache(key, payload);
+        setData(payload);
+        setStatus("ready");
+        return;
+      } catch {
+        /* try again */
+      }
+    }
+    setStatus("error");
   }, []);
 
-  // Live countdown tick.
+  // Start on the client only, so the server and browser never disagree about the time.
   useEffect(() => {
-    const interval = setInterval(() => setNow(new Date()), 1000);
+    const d = new Date();
+    setNow(d);
+    setDay(dayKey(d));
+  }, []);
+
+  useEffect(() => {
+    if (day) load(day);
+  }, [day, load]);
+
+  // Live countdown tick, and roll over to the new day at midnight.
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const d = new Date();
+      setNow(d);
+      setDay((prev) => (prev && prev !== dayKey(d) ? dayKey(d) : prev));
+    }, 1000);
     return () => clearInterval(interval);
   }, []);
 
-  if (error) {
+  const times = data?.timings ?? null;
+  const hijri = data?.hijri ?? null;
+
+  if (status === "error" && !data) {
     return (
-      <div className="relative overflow-hidden rounded-2xl border border-gold/30 bg-white shadow-sm px-6 py-5 text-ink/60 max-w-sm w-full">
-        {error}
-      </div>
+      <Shell>
+        <p className="font-display text-lg text-ink">Prayer Times</p>
+        <p className="mt-2 text-sm text-ink/60">
+          We couldn&apos;t load today&apos;s prayer times. Please check your connection.
+        </p>
+        <button
+          type="button"
+          onClick={() => day && load(day)}
+          className="mt-4 rounded-full bg-emerald px-5 py-2 text-sm font-semibold text-cream transition hover:bg-emerald-dark"
+        >
+          Try again
+        </button>
+      </Shell>
     );
   }
 
-  if (!times || !hijri) {
-    return (
-      <div className="relative overflow-hidden rounded-2xl border border-gold/30 bg-white shadow-sm px-6 py-5 text-ink/50 max-w-sm w-full">
-        Loading prayer times…
-      </div>
-    );
-  }
+  if (!times || !hijri || !now) return <Skeleton />;
 
   // Find the next actionable prayer; wrap to tomorrow's Fajr once Isha has passed today.
   let nextKey: keyof PrayerTimes = "Fajr";

@@ -22,6 +22,7 @@ export const SCHOOL = {
   latitude: 8.8465,
   longitude: 7.8736,
   year: 2026,
+  timezone: "Africa/Lagos",
   mapQuery: "Al-Mumtaz Academy, Tudun Wada, Nasarawa Road, Keffi, Nasarawa State, Nigeria",
 };
 
